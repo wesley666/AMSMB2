@@ -20,7 +20,8 @@ final class SMB2Directory: Collection {
 
     init(_ path: String, on client: SMB2Client) throws {
         self.path = path
-        let (_, handle) = try client.async_await(dataHandler: OpaquePointer.init) { context, cbPtr -> Int32 in
+        let (_, handle) = try client.async_await(requiresLiveConnection: true, dataHandler: OpaquePointer.init) {
+            context, cbPtr -> Int32 in
             smb2_opendir_async(context, path, SMB2Client.generic_handler, cbPtr)
         }
         

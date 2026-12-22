@@ -17,7 +17,7 @@ import SystemPackage
 
 extension FileDescriptor {
     static var invalid: FileDescriptor { .init(rawValue: -1) }
-    var isValidSocket: Bool { rawValue > 0 }
+    var isValidSocket: Bool { rawValue >= 0 }
 }
 
 /// Provides synchronous operation on SMB2
@@ -87,7 +87,8 @@ extension SMB2Client {
     }
     
     var isActive: Bool {
-        (try? smb2_context_active(context.unwrap())) == 1 && fileDescriptor.isValidSocket
+        // libsmb2 7 tracks only server-side contexts in smb2_context_active().
+        fileDescriptor.isValidSocket
     }
     
     var timeout: TimeInterval {
@@ -158,7 +159,7 @@ extension SMB2Client {
 
     var seal: Bool {
         get {
-            context?.pointee.seal ?? 0 != 0
+            (try? withThreadSafeContext { $0.pointee.seal != 0 }) ?? false
         }
         set {
             try? withThreadSafeContext { context in
@@ -191,7 +192,7 @@ extension SMB2Client {
     }
 
     var share: String? {
-        context?.pointee.share.map(String.init(cString:))
+        try? withThreadSafeContext { $0.pointee.share.map(String.init(cString:)) }
     }
 
     var version: Version {
@@ -210,11 +211,7 @@ extension SMB2Client {
     }
     
     var fileDescriptor: FileDescriptor {
-        do {
-            return try .init(rawValue: smb2_get_fd(context.unwrap()))
-        } catch {
-            return .invalid
-        }
+        (try? withThreadSafeContext { FileDescriptor(rawValue: smb2_get_fd($0)) }) ?? .invalid
     }
 
     var errorString: String? {
@@ -236,22 +233,17 @@ extension SMB2Client {
     func whichEvents() throws -> Int16 {
         try Int16(truncatingIfNeeded: smb2_which_events(context.unwrap()))
     }
-
-    func service(revents: Int32) throws {
-        let result = smb2_service(context, revents)
-        if result < 0 {
-            smb2_destroy_context(context)
-            context = nil
-            try POSIXError.throwIfError(result, description: errorString)
-        }
-    }
 }
 
 // MARK: Connectivity
 
 extension SMB2Client {
+    func canReuse(share name: String, encrypted: Bool) -> Bool {
+        isActive && share == name && (!encrypted || seal)
+    }
+
     func connect(server: String, share: String, user: String) throws {
-        try async_await { context, cbPtr -> Int32 in
+        try async_await(requiresLiveConnection: true) { context, cbPtr -> Int32 in
             smb2_connect_share_async(
                 context, server, share, user, SMB2Client.generic_handler, cbPtr
             )
@@ -268,7 +260,7 @@ extension SMB2Client {
         if !isActive {
             throw POSIXError(.socketNotConnected, description: nil)
         }
-        try async_await { context, cbPtr -> Int32 in
+        try async_await(requiresLiveConnection: true) { context, cbPtr -> Int32 in
             smb2_echo_async(context, SMB2Client.generic_handler, cbPtr)
         }
     }
@@ -278,9 +270,14 @@ extension SMB2Client {
 
 extension SMB2Client {
     func shareEnum() throws -> [SMB2Share] {
-        try async_await(dataHandler: [SMB2Share].init) { context, cbPtr -> Int32 in
-            smb2_share_enum_async(context, SHARE_INFO_1, SMB2Client.generic_handler, cbPtr)
-        }.data
+        let (status, shares) = try async_await(dataHandler: [SMB2Share].init) { context, cbPtr -> Int32 in
+            smb2_share_enum_async(context, SMB2_SHARE_INFO_1, SMB2Client.generic_handler, cbPtr)
+        }
+        // Negative errno is handled by async_await. A positive status is a Windows error.
+        guard status == 0 else {
+            throw POSIXError(.ioError, description: "NetrShareEnum failed (WERROR \(status))")
+        }
+        return shares
     }
 
     func shareEnumSwift() throws -> [SMB2Share] {
@@ -412,18 +409,25 @@ extension SMB2Client {
         }
         
     }
-    /// When waiting fails (timeout, poll error), the request is still queued in libsmb2 and
-    /// its callback still points at `cb`, which lives on the caller's stack. A late reply,
-    /// read by the next request or by `disconnect()`, would then call into memory that is
-    /// gone. So the connection is closed: `smb2_destroy_context()` closes the socket before it
-    /// cancels what is queued, and `generic_handler` ignores callbacks without a socket.
-    private func wait_for_reply(_ cb: inout CBData) throws {
+    /// A failed connection must be destroyed before returning. An unfinished request
+    /// can still have a callback pointing to `cb` on the caller's stack.
+    /// `smb2_destroy_context()` closes the socket before cancelling queued requests,
+    /// so `generic_handler` ignores those callbacks.
+    private func wait_for_reply(
+        _ cb: inout CBData, requiresLiveConnection: Bool, checkStatus: (CBData) throws -> Void
+    ) throws {
         do {
             try poll_for_reply(&cb)
         } catch {
-            abandonConnection()
-            throw error
+            defer { abandonConnection() }
+            // One service call may deliver the final reply before reporting EOF.
+            // Decode it while the context is valid. Only self-contained results survive teardown.
+            guard cb.isFinished else { throw error }
+            try checkStatus(cb)
+            if requiresLiveConnection { throw error }
+            return
         }
+        try checkStatus(cb)
     }
 
     private func abandonConnection() {
@@ -455,13 +459,27 @@ extension SMB2Client {
                 continue
             }
             
-            try service(revents: Int32(pfd.revents))
+            // smb2_service returns -1 for transport failure, not -errno. Capture the
+            // actual failure before wait_for_reply abandons the context.
+            if smb2_service(context, Int32(pfd.revents)) < 0 {
+                if !cb.isFinished, !fileDescriptor.isValidSocket, ntError != .success {
+                    // Session setup and tree connect can close the socket before calling back.
+                    let status = ntError
+                    let code: Errno = switch status.rawValue {
+                    case SMB2_STATUS_LOGON_FAILURE, SMB2_STATUS_WRONG_PASSWORD: .permissionDenied
+                    default: status.errno
+                    }
+                    throw POSIXError(code, description: errorString)
+                }
+                throw POSIXError(.connectionReset, description: errorString)
+            }
         }
     }
 
     static let generic_handler: smb2_command_cb = { smb2, status, command_data, cbdata in
         do {
-            guard try smb2.unwrap().pointee.fd > 0 else { return }
+            // A refused TCP connection still has a connecting fd. Destruction closes both kinds.
+            guard try smb2_get_fd(smb2.unwrap()) >= 0 else { return }
             let cbdata = try cbdata.unwrap().bindMemory(to: CBData.self, capacity: 1).pointee
             if NTStatus(rawValue: status) != .success {
                 cbdata.result = status
@@ -478,12 +496,17 @@ extension SMB2Client {
     ) throws -> R
 
     @discardableResult
-    func async_await(execute handler: UnsafeContextHandler<Int32>) throws -> Int32 {
-        try async_await(dataHandler: { _, _ in }, execute: handler).result
+    func async_await(
+        requiresLiveConnection: Bool = false, execute handler: UnsafeContextHandler<Int32>
+    ) throws -> Int32 {
+        try async_await(
+            requiresLiveConnection: requiresLiveConnection, dataHandler: { _, _ in }, execute: handler
+        ).result
     }
 
     @discardableResult
     func async_await<DataType>(
+        requiresLiveConnection: Bool = false,
         dataHandler: @escaping ContextHandler<DataType>,
         execute handler: UnsafeContextHandler<Int32>
     )
@@ -504,12 +527,11 @@ extension SMB2Client {
                 try handler(context, cb)
             }
             try POSIXError.throwIfError(result, description: errorString)
-            try wait_for_reply(&cb)
-            let cbResult = cb.result
-            
-            try POSIXError.throwIfError(cbResult, description: errorString)
+            try wait_for_reply(&cb, requiresLiveConnection: requiresLiveConnection) {
+                try POSIXError.throwIfError($0.result, description: errorString)
+            }
             if let error = dataHandlerError { throw error }
-            return try (cbResult, resultData.unwrap())
+            return try (cb.result, resultData.unwrap())
         }
     }
 
@@ -522,6 +544,7 @@ extension SMB2Client {
 
     @discardableResult
     func async_await_pdu<DataType>(
+        requiresLiveConnection: Bool = false,
         dataHandler: @escaping ContextHandler<DataType>,
         execute handler: UnsafeContextHandler<UnsafeMutablePointer<smb2_pdu>?>
     )
@@ -542,9 +565,9 @@ extension SMB2Client {
                 try handler(context, cb).unwrap()
             }
             smb2_queue_pdu(context, pdu)
-            try wait_for_reply(&cb)
-
-            try cb.status.throwIfError()
+            try wait_for_reply(&cb, requiresLiveConnection: requiresLiveConnection) {
+                try $0.status.throwIfError()
+            }
             if let error = dataHandlerError { throw error }
             return try (cb.status.rawValue, resultData.unwrap())
         }
@@ -639,15 +662,15 @@ struct ShareProperties: RawRepresentable {
     let rawValue: UInt32
 
     var type: ShareType {
-        ShareType(rawValue: rawValue & 0x0fff_ffff)!
+        ShareType(rawValue: rawValue & 3)!
     }
 
     var isTemporary: Bool {
-        rawValue & UInt32(bitPattern: SHARE_TYPE_TEMPORARY) != 0
+        rawValue & UInt32(bitPattern: SMB2_SHARE_TYPE_TEMPORARY) != 0
     }
 
     var isHidden: Bool {
-        rawValue & SHARE_TYPE_HIDDEN != 0
+        rawValue & SMB2_SHARE_TYPE_HIDDEN != 0
     }
 }
 

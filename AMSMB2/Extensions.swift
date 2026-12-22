@@ -179,19 +179,28 @@ extension RangeExpression where Bound: FixedWidthInteger {
 }
 
 extension Date {
-    init(_ timespec: timespec) {
+    init(smbSeconds seconds: UInt64, nanoseconds: UInt64) {
+        // libsmb2 stores signed Unix seconds in the unsigned fields of smb2_stat_64.
         self.init(
-            timeIntervalSince1970: TimeInterval(timespec.tv_sec) + TimeInterval(
-                timespec.tv_nsec / 1000
-            ) / TimeInterval(USEC_PER_SEC)
+            timeIntervalSince1970: TimeInterval(Int64(bitPattern: seconds))
+                + TimeInterval(nanoseconds / 1000) / TimeInterval(USEC_PER_SEC)
         )
     }
 }
 
-extension timespec {
-    init(_ date: Date) {
+extension smb2_timeval {
+    init(_ date: Date?) throws {
+        self.init()
+        guard let date else { return }
+
+        // Match libsmb2: round seconds down so microseconds stay nonnegative before 1970.
         let interval = date.timeIntervalSince1970
-        self.init(tv_sec: .init(interval), tv_nsec: Int(interval.truncatingRemainder(dividingBy: 1) * Double(NSEC_PER_SEC)))
+        let seconds = interval.rounded(.down)
+        guard seconds >= -11_644_473_600, let wholeSeconds = time_t(exactly: seconds) else {
+            throw POSIXError(.invalidArgument, description: "Date outside the SMB timestamp range.")
+        }
+        tv_sec = wholeSeconds
+        tv_usec = .init((interval - seconds) * Double(USEC_PER_SEC))
     }
 }
 

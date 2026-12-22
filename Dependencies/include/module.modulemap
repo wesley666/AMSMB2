@@ -1,0 +1,13 @@
+module SMB2 [system] [extern_c] {
+    header "../libsmb2/include/apple/config.h"
+    header "smb2/smb2-errors.h"
+    header "smb2/smb2.h"
+    header "smb2/libsmb2.h"
+    header "smb2/libsmb2-share-enum.h"
+    header "libsmb2-private.h"
+
+    explicit module Raw {
+        header "smb2/libsmb2-raw.h"
+    }
+    export *
+}

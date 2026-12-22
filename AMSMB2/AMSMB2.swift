@@ -244,9 +244,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         with(completionHandler: completionHandler) {
             self.connectLock.lock()
             defer { self.connectLock.unlock() }
-            if self.client == nil || !self.client.unsafelyUnwrapped.isActive
-                || self.client?.share != name
-            {
+            if self.client?.canReuse(share: name, encrypted: encrypted) != true {
                 self.client = try self.connect(shareName: name, encrypted: encrypted)
             }
 
@@ -543,30 +541,13 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         ofItemAtPath path: String,
         completionHandler: SimpleCompletionHandler
     ) {
-        var stat = smb2_stat_64()
+        let creationDate = attributes.creationDate
+        let accessDate = attributes.contentAccessDate
+        let writeDate = attributes.contentModificationDate
+        let changeDate = attributes.attributeModificationDate
         var smb2Attributes = SMB2FileHandle.Attributes()
         for attribute in attributes {
             switch attribute.key {
-            case .creationDateKey:
-                attributes.creationDate.map(timespec.init).map {
-                    stat.smb2_btime = .init($0.tv_sec)
-                    stat.smb2_btime_nsec = .init($0.tv_nsec)
-                }
-            case .contentAccessDateKey:
-                attributes.contentAccessDate.map(timespec.init).map {
-                    stat.smb2_atime = .init($0.tv_sec)
-                    stat.smb2_atime_nsec = .init($0.tv_nsec)
-                }
-            case .contentModificationDateKey:
-                attributes.contentModificationDate.map(timespec.init).map {
-                    stat.smb2_mtime = .init($0.tv_sec)
-                    stat.smb2_mtime_nsec = .init($0.tv_nsec)
-                }
-            case .attributeModificationDateKey:
-                attributes.contentModificationDate.map(timespec.init).map {
-                    stat.smb2_ctime = .init($0.tv_sec)
-                    stat.smb2_ctime_nsec = .init($0.tv_nsec)
-                }
             case .isUserImmutableKey:
                 guard let value = attribute.value as? Bool else { break }
                 smb2Attributes.insert(value ? .readonly : .normal)
@@ -585,9 +566,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             smb2Attributes.remove(.normal)
         }
         
-        with(completionHandler: completionHandler) { [stat, smb2Attributes] client in
+        with(completionHandler: completionHandler) { [smb2Attributes] client in
+            var info = smb2_file_basic_info()
+            info.creation_time = try .init(creationDate)
+            info.last_access_time = try .init(accessDate)
+            info.last_write_time = try .init(writeDate)
+            info.change_time = try .init(changeDate)
+            info.file_attributes = smb2Attributes.rawValue
+
             let file = try SMB2FileHandle(forUpdatingAtPath: path, on: client)
-            try file.set(stat: stat, attributes: smb2Attributes)
+            try file.setInfo(info, infoClass: .basic)
         }
     }
     
@@ -1008,7 +996,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 while offset < range.upperBound {
                     // Read optimal read size, or less if less is remaining.
                     let remainingLength = range.upperBound - offset
-                    let optimizedReadSize = file.optimizedReadSize
+                    let optimizedReadSize = try file.optimizedReadSize
                     let length = remainingLength < optimizedReadSize ? Int(remainingLength) : optimizedReadSize
                     let data = try file.read(length: length)
                     if data.isEmpty {
@@ -1429,7 +1417,8 @@ extension SMB2Manager {
     private func initClient(_ client: SMB2Client, encrypted: Bool) {
         client.securityMode = [.enabled]
         client.authentication = .ntlmSsp
-        client.seal = encrypted
+        // In libsmb2 7 an explicit false forbids encryption even if the share requires it.
+        if encrypted { client.seal = true }
 
         client.domain = _domain
         client.workstation = _workstation
@@ -1440,7 +1429,6 @@ extension SMB2Manager {
 
     private func connect(shareName: String, encrypted: Bool) throws -> SMB2Client {
         let client = try SMB2Client()
-        self.client = client
         initClient(client, encrypted: encrypted)
         let server = url.host! + (url.port.map { ":\($0)" } ?? "")
         try client.connect(server: server, share: shareName, user: _user)
@@ -1510,15 +1498,18 @@ extension SMB2Manager {
         -> [[URLResourceKey: any Sendable]]
     {
         var contents = [[URLResourceKey: any Sendable]]()
-        let dir = try SMB2Directory(path.trimmedPath, on: client)
-        for ent in dir {
-            let name = String(cString: ent.name)
-            if [".", ".."].contains(name) { continue }
-            var result = [URLResourceKey: any Sendable]()
-            result[.nameKey] = name
-            result[.pathKey] = path.appendingPath(name, isDirectory: ent.st.isDirectory)
-            ent.st.populateResourceValue(&result)
-            contents.append(result)
+        // libsmb2 owns the entry names until the directory or its context is freed.
+        try client.withThreadSafeContext { _ in
+            let dir = try SMB2Directory(path.trimmedPath, on: client)
+            for ent in dir {
+                let name = String(cString: ent.name)
+                if [".", ".."].contains(name) { continue }
+                var result = [URLResourceKey: any Sendable]()
+                result[.nameKey] = name
+                result[.pathKey] = path.appendingPath(name, isDirectory: ent.st.isDirectory)
+                ent.st.populateResourceValue(&result)
+                contents.append(result)
+            }
         }
 
         if recursive {
@@ -1562,9 +1553,9 @@ extension SMB2Manager {
                 } else {
                     let bytes = try handle(
                         client, itemPath, destPath
-                    ) { [totalCopied] bytes, _, _ -> Int64? in
+                    ) { [totalCopied] bytes, soFar, _ -> Int64? in
                         if let progress {
-                            return progress(totalCopied + Int64(bytes), overallSize) ? bytes : nil
+                            return progress(totalCopied + soFar, overallSize) ? bytes : nil
                         } else {
                             return bytes
                         }
@@ -1594,30 +1585,19 @@ extension SMB2Manager {
     ) throws -> Int64? {
         let fileSource = try SMB2FileHandle(forReadingAtPath: path, on: client)
         let size = try Int64(fileSource.fstat().smb2_size)
-        let sourceKey: IOCtl.RequestResumeKey = try fileSource.fcntl(command: .srvRequestResumeKey)
-        // TODO: Get chunk size from server
-        let chunkSize = fileSource.optimizedWriteSize
-        let chunkArray = stride(from: 0, to: UInt64(size), by: chunkSize).map {
-            IOCtl.SrvCopyChunk(
-                sourceOffset: $0, targetOffset: $0,
-                length: min(UInt32(UInt64(size) - $0), UInt32(chunkSize))
-            )
-        }
+        let sourceKey = try fileSource.requestResumeKey()
+        // Samba limits COPYCHUNK to 1 MiB even when it negotiates larger writes.
+        let chunkSize = try min(fileSource.optimizedWriteSize, 1024 * 1024)
         let fileDest = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
-        var shouldContinue = true
-        for chunk in chunkArray {
-            let chunkCopy = IOCtl.SrvCopyChunkCopy(sourceKey: sourceKey.resumeKey, chunks: [chunk])
-            try fileDest.fcntl(command: .srvCopyChunk, args: chunkCopy)
-            if let progress {
-                shouldContinue =
-                    progress(Int64(chunk.length), Int64(chunk.sourceOffset) + Int64(chunk.length), size) != nil
-            }
-            
-            if !shouldContinue {
-                break
+        for offset in stride(from: 0, to: UInt64(size), by: chunkSize) {
+            let chunk = smb2_srv_copychunk(offset: offset, fileSize: UInt64(size), chunkSize: chunkSize)
+            try fileDest.copyChunk(chunk, from: sourceKey)
+            let length = Int64(chunk.length)
+            if let progress, progress(length, Int64(offset) + length, size) == nil {
+                return nil
             }
         }
-        return shouldContinue ? size : nil
+        return size
     }
 
     private func copyContentsOfFile(
@@ -1677,8 +1657,8 @@ extension SMB2Manager {
             var shouldContinue = true
             var sent: Int64 = 0
             try file.seek(offset: range.lowerBound, from: .start)
-            while shouldContinue {
-                let prefCount = Int(min(Int64(file.optimizedReadSize), Int64(size - sent)))
+            while shouldContinue && sent < size {
+                let prefCount = try Int(min(Int64(file.optimizedReadSize), Int64(size - sent)))
                 guard prefCount > 0 else {
                     break
                 }
@@ -1711,7 +1691,7 @@ extension SMB2Manager {
         } else {
             file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         }
-        let chunkSize = chunkSize > 0 ? chunkSize : file.optimizedWriteSize
+        let chunkSize = chunkSize > 0 ? chunkSize : try file.optimizedWriteSize
         var totalWritten: UInt64 = 0
 
         try stream.withOpenStream {

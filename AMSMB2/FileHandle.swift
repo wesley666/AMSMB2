@@ -110,7 +110,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         var leaseData = opLock.leaseContext.map { Data($0.regions.joined()) } ?? .init()
         defer { withExtendedLifetime(leaseData) {} }
         let (_, result) = try path.replacingOccurrences(of: "/", with: "\\").withCString { path in
-            try client.async_await_pdu(dataHandler: SMB2FileID.init) {
+            try client.async_await_pdu(requiresLiveConnection: true, dataHandler: SMB2FileID.init) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
                 var req = smb2_create_request()
                 req.requested_oplock_level = opLock.lockLevel
@@ -151,7 +151,9 @@ final class SMB2FileHandle: @unchecked Sendable {
     init(fileDescriptor: smb2_file_id, on client: SMB2Client) throws {
         self.client = client
         var fileDescriptor = fileDescriptor
-        self.handle = smb2_fh_from_file_id(client.context, &fileDescriptor)
+        self.handle = try client.withThreadSafeContext { context in
+            try smb2_fh_from_file_id(context, &fileDescriptor).unwrap()
+        }
     }
 
     // This initializer does not support O_SYMLINK.
@@ -161,7 +163,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         lock: OpLock = .none,
         on client: SMB2Client
     ) throws {
-        let (_, handle) = try client.async_await(dataHandler: OpaquePointer.init) {
+        let (_, handle) = try client.async_await(requiresLiveConnection: true, dataHandler: OpaquePointer.init) {
             context, cbPtr -> Int32 in
             let flags = mode.rawValue | options.rawValue
             var leaseKey = lock.leaseContext.map { Data(value: $0.key) } ?? Data()
@@ -187,7 +189,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         } catch {}
     }
 
-    var fileId: UUID {
+    private var fileId: UUID {
         .init(uuid: (try? smb2_get_file_id(handle.unwrap()).unwrap().pointee) ?? compound_file_id)
     }
 
@@ -223,29 +225,6 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
     }
     
-    func set(stat: smb2_stat_64, attributes: Attributes) throws {
-        let bfi = smb2_file_basic_info(
-            creation_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_btime),
-                tv_usec: .init(stat.smb2_btime_nsec / 1000)
-            ),
-            last_access_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_atime),
-                tv_usec: .init(stat.smb2_atime_nsec / 1000)
-            ),
-            last_write_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_mtime),
-                tv_usec: .init(stat.smb2_mtime_nsec / 1000)
-            ),
-            change_time: smb2_timeval(
-                tv_sec: .init(stat.smb2_ctime),
-                tv_usec: .init(stat.smb2_ctime_nsec / 1000)
-            ),
-            file_attributes: attributes.rawValue
-        )
-        try setInfo(bfi, infoClass: .basic)
-    }
-
     func resize(to newSize: UInt64) throws {
         let handle = try handle.unwrap()
         try client.async_await { context, cbPtr -> Int32 in
@@ -253,21 +232,18 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
     }
 
-    var maxReadSize: Int {
-        (try? Int(client.withThreadSafeContext(smb2_get_max_read_size))) ?? -1
-    }
-
-    /// This value allows softer streaming
     var optimizedReadSize: Int {
-        maxReadSize
+        get throws { try Int(client.withThreadSafeContext(smb2_get_max_read_size)) }
     }
 
     @discardableResult
     func seek(offset: Int64, from whence: FileDescriptor.SeekOrigin) throws -> Int64 {
         let handle = try handle.unwrap()
-        let result = smb2_lseek(client.context, handle, offset, whence.rawValue, nil)
-        try POSIXError.throwIfError(result, description: client.errorString)
-        return result
+        return try client.withThreadSafeContext { context in
+            let result = smb2_lseek(context, handle, offset, whence.rawValue, nil)
+            try POSIXError.throwIfError(result, description: client.errorString)
+            return result
+        }
     }
 
     func read(length: Int = 0) throws -> Data {
@@ -276,7 +252,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         )
 
         let handle = try handle.unwrap()
-        let count = length > 0 ? length : optimizedReadSize
+        let count = length > 0 ? length : try optimizedReadSize
         var buffer = Data(repeating: 0, count: count)
         let result = try buffer.withUnsafeMutableBytes { buffer in
             try client.async_await { context, cbPtr -> Int32 in
@@ -294,7 +270,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         )
 
         let handle = try handle.unwrap()
-        let count = length > 0 ? length : optimizedReadSize
+        let count = length > 0 ? length : try optimizedReadSize
         var buffer = Data(repeating: 0, count: count)
         let result = try buffer.withUnsafeMutableBytes { buffer in
             try client.async_await { context, cbPtr -> Int32 in
@@ -307,12 +283,8 @@ final class SMB2FileHandle: @unchecked Sendable {
         return buffer.prefix(Int(result))
     }
 
-    var maxWriteSize: Int {
-        (try? Int(client.withThreadSafeContext(smb2_get_max_write_size))) ?? -1
-    }
-
     var optimizedWriteSize: Int {
-        maxWriteSize
+        get throws { try Int(client.withThreadSafeContext(smb2_get_max_write_size)) }
     }
 
     func write<DataType: DataProtocol>(data: DataType) throws -> Int {
@@ -392,6 +364,26 @@ final class SMB2FileHandle: @unchecked Sendable {
         return result
     }
 
+    func requestResumeKey() throws -> smb2_srv_copychunk_resume_key {
+        try client.async_await(dataHandler: smb2_srv_copychunk_resume_key.init) { context, cbPtr in
+            smb2_request_resume_key_async(context, try handle.unwrap(), SMB2Client.generic_handler, cbPtr)
+        }.data
+    }
+
+    func copyChunk(_ chunk: smb2_srv_copychunk, from key: smb2_srv_copychunk_resume_key) throws {
+        var key = key
+        var chunk = chunk
+        try client.async_await(dataHandler: { client, output in
+            // A failed copy can still return server limits owned by the caller.
+            smb2_free_data(client.context, output)
+        }) { context, cbPtr in
+            smb2_copychunk_async(
+                context, UInt32(SMB2_FSCTL_SRV_COPYCHUNK), &key, try handle.unwrap(),
+                &chunk, 1, SMB2Client.generic_handler, cbPtr
+            )
+        }
+    }
+
     @discardableResult
     func fcntl<DataType: DataProtocol, R: DecodableResponse>(
         command: IOCtl.Command, args: DataType = Data()
@@ -399,19 +391,19 @@ final class SMB2FileHandle: @unchecked Sendable {
         defer { withExtendedLifetime(args) {} }
         var inputBuffer = [UInt8](args)
         return try inputBuffer.withUnsafeMutableBytes { buf in
-            var req = smb2_ioctl_request(
-                ctl_code: command.rawValue,
-                file_id: fileId.uuid,
-                input_offset: 0, input_count: .init(buf.count),
-                max_input_response: 0,
-                output_offset: 0, output_count: UInt32(client.maximumTransactionSize),
-                max_output_response: 65535,
-                flags: .init(SMB2_0_IOCTL_IS_FSCTL),
-                input: buf.baseAddress
-            )
             return try client.async_await_pdu(dataHandler: R.init) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
-                smb2_cmd_ioctl_async(context, &req, SMB2Client.generic_handler, cbPtr)
+                var req = smb2_ioctl_request(
+                    ctl_code: command.rawValue,
+                    file_id: fileId.uuid,
+                    input_offset: 0, input_count: .init(buf.count),
+                    max_input_response: 0,
+                    output_offset: 0, output_count: UInt32(client.maximumTransactionSize),
+                    max_output_response: 65535,
+                    flags: .init(SMB2_0_IOCTL_IS_FSCTL),
+                    input: buf.baseAddress
+                )
+                return smb2_cmd_ioctl_async(context, &req, SMB2Client.generic_handler, cbPtr)
             }.data
         }
     }
@@ -843,18 +835,10 @@ extension smb2_stat_64 {
         dic[.isRegularFileKey] = NSNumber(value: resourceType == .file)
         dic[.isSymbolicLinkKey] = NSNumber(value: resourceType == .link)
 
-        dic[.contentModificationDateKey] = Date(
-            timespec(tv_sec: Int(smb2_mtime), tv_nsec: Int(smb2_mtime_nsec))
-        )
-        dic[.attributeModificationDateKey] = Date(
-            timespec(tv_sec: Int(smb2_ctime), tv_nsec: Int(smb2_ctime_nsec))
-        )
-        dic[.contentAccessDateKey] = Date(
-            timespec(tv_sec: Int(smb2_atime), tv_nsec: Int(smb2_atime_nsec))
-        )
-        dic[.creationDateKey] = Date(
-            timespec(tv_sec: Int(smb2_btime), tv_nsec: Int(smb2_btime_nsec))
-        )
+        dic[.contentModificationDateKey] = Date(smbSeconds: smb2_mtime, nanoseconds: smb2_mtime_nsec)
+        dic[.attributeModificationDateKey] = Date(smbSeconds: smb2_ctime, nanoseconds: smb2_ctime_nsec)
+        dic[.contentAccessDateKey] = Date(smbSeconds: smb2_atime, nanoseconds: smb2_atime_nsec)
+        dic[.creationDateKey] = Date(smbSeconds: smb2_btime, nanoseconds: smb2_btime_nsec)
     }
 }
 

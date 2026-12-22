@@ -132,6 +132,16 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssert(swiftShares.contains(where: { $0.name == self.share }))
     }
 
+    func testShareEnumerationKeepsConnectedShare() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share, encrypted: encrypted)
+
+        let shares = try await smb.listShares(enumerateHidden: true)
+        XCTAssertTrue(shares.contains { $0.name == share })
+        let root = try await smb.attributesOfItem(atPath: "/")
+        XCTAssertTrue(root.isDirectory)
+    }
+
     func testFileSystemAttributes() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)
@@ -609,7 +619,19 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         try await smb.createDirectory(atPath: root)
         try await smb.createDirectory(atPath: "\(root)/subdir")
         try await smb.write(data: [0x01, 0x02, 0x03], toPath: "\(root)/file", progress: nil)
-        try await smb.copyItem(atPath: root, toPath: rootCopy, recursive: true, progress: nil)
+        let largeFile = Data(repeating: 0x5a, count: 2 * 1024 * 1024 + 17)
+        try await smb.write(data: largeFile, toPath: "\(root)/subdir/large", progress: nil)
+
+        let expectedSize = Int64(3 + largeFile.count)
+        let copied = ManagedAtomic<Int64>(0)
+        try await smb.copyItem(atPath: root, toPath: rootCopy, recursive: true) { progress, total in
+            let previous = copied.exchange(progress, ordering: .relaxed)
+            XCTAssertGreaterThan(progress, previous)
+            XCTAssertLessThanOrEqual(progress - previous, 1024 * 1024)
+            XCTAssertEqual(total, expectedSize)
+            return true
+        }
+        XCTAssertEqual(copied.load(ordering: .relaxed), expectedSize)
         let attribs = try await smb.attributesOfItem(atPath: "\(rootCopy)/file")
         XCTAssertEqual(attribs.fileSize, 3)
     }
