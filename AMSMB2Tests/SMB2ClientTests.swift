@@ -12,6 +12,20 @@ import XCTest
 @testable import AMSMB2
 
 final class SMB2ClientTests: XCTestCase {
+    func testAppendingPathFromShareRoot() {
+        let movies = "/".appendingPath("Movies", isDirectory: true)
+        XCTAssertEqual(movies, "/Movies/")
+        let action = movies.appendingPath("Action", isDirectory: true)
+        XCTAssertEqual(action, "/Movies/Action/")
+        XCTAssertEqual(action.appendingPath("A.mp4"), "/Movies/Action/A.mp4")
+    }
+
+    func testAppendingPathKeepsRelativePathsRelative() {
+        XCTAssertEqual("Movies".appendingPath("A.mp4"), "Movies/A.mp4")
+        XCTAssertEqual("Movies/".appendingPath("/A.mp4"), "Movies/A.mp4")
+        XCTAssertEqual("Movies\\".appendingPath("A.mp4"), "Movies/A.mp4")
+    }
+
     func testConcurrentClientLifetimes() {
         DispatchQueue.concurrentPerform(iterations: 1_000) { _ in
             do {

@@ -1542,12 +1542,14 @@ extension SMB2Manager {
             let list = try listDirectory(client: client, path: path, recursive: recursive)
                 .sortedByPath(.orderedAscending)
             let overallSize = list.overallSize
+            let sourceRoot = path.trimmedPath
+            let destinationRoot = toPath.trimmedPath
 
             var totalCopied: Int64 = 0
             for item in list {
                 let itemPath = try item.path.unwrap()
                 let destPath = itemPath.trimmedPath
-                    .replacingOccurrences(of: path, with: toPath, options: .anchored)
+                    .replacingOccurrences(of: sourceRoot, with: destinationRoot, options: .anchored)
                 if item.isDirectory {
                     try client.mkdir(destPath)
                 } else {

@@ -634,6 +634,13 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(copied.load(ordering: .relaxed), expectedSize)
         let attribs = try await smb.attributesOfItem(atPath: "\(rootCopy)/file")
         XCTAssertEqual(attribs.fileSize, 3)
+
+        let nestedCopy = "\(rootCopy)/nested"
+        try await smb.copyItem(atPath: "\(root)/", toPath: nestedCopy, recursive: true, progress: nil)
+        let topLevel = try await smb.attributesOfItem(atPath: "\(nestedCopy)/file")
+        let nested = try await smb.attributesOfItem(atPath: "\(nestedCopy)/subdir/large")
+        XCTAssertEqual(topLevel.fileSize, 3)
+        XCTAssertEqual(nested.fileSize, Int64(largeFile.count))
     }
 
     func testRemove() async throws {
